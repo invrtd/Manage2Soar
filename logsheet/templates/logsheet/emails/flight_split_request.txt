@@ -1,3 +1,4 @@
+{% autoescape off %}
 {{ title }}
 
 {{ intro }}
@@ -12,3 +13,4 @@ Requested split: {{ split_request.get_split_type_display }}
 
 This is an automated message from {{ club_name }}.
 {{ site_url }}
+{% endautoescape %}
