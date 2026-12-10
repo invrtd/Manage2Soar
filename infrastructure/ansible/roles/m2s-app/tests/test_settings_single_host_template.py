@@ -9,6 +9,7 @@ differ, and compares the parsed Python body instead.
 import ast
 from pathlib import Path
 
+import pytest
 import yaml
 from jinja2 import Environment, FileSystemLoader, Template, select_autoescape
 
@@ -28,6 +29,35 @@ ROLE_DEFAULTS = ROLE_DIR / "defaults" / "main.yml"
 # supply each one (resolved from the role defaults, exactly as ansible does at
 # deploy time) or the rendered module diverges from the checked-in module.
 TEMPLATE_ROLE_VARS = ("m2s_import_export_tmp_dir", "m2s_stats_dump_root")
+
+
+@pytest.mark.parametrize(
+    ("mail_host", "mail_hostname", "mail_server_enabled", "expected_username"),
+    [
+        ("mail.smtp2go.com", "mail.club.example", True, "relay-user"),
+        ("localhost", "mail.club.example", True, "m2s-app@club.example"),
+        ("127.0.0.1", "mail.club.example", True, "m2s-app@club.example"),
+        ("::1", "mail.club.example", True, "m2s-app@club.example"),
+        ("MAIL.CLUB.EXAMPLE.", "mail.club.example", True, "m2s-app@club.example"),
+        ("mail.smtp2go.com", "mail.club.example", False, "relay-user"),
+    ],
+)
+def test_django_smtp_credentials_match_submission_host(
+    mail_host, mail_hostname, mail_server_enabled, expected_username
+):
+    env = Environment(loader=FileSystemLoader(TEMPLATE_DIR))
+    env.filters["bool"] = bool
+    rendered = env.get_template("env.j2").render(
+        m2s_email_host=mail_host,
+        mail_hostname=mail_hostname,
+        mail_server_enabled=mail_server_enabled,
+        mail_domain="club.example",
+        vault_email_host_user="relay-user",
+        vault_email_host_password="test-password",
+        m2s_extra_env_vars={},
+    )
+    assert f"EMAIL_HOST_USER={expected_username}" in rendered.splitlines()
+    assert "EMAIL_HOST_PASSWORD=test-password" in rendered.splitlines()
 
 
 def _render_context() -> dict:
