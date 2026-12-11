@@ -1019,10 +1019,12 @@ class FinalizationEmailOutbox(models.Model):
     STATUS_PENDING = "pending"
     STATUS_SENT = "sent"
     STATUS_FAILED = "failed"
+    STATUS_CANCELLED = "cancelled"
     STATUS_CHOICES = [
         (STATUS_PENDING, "Pending"),
         (STATUS_SENT, "Sent"),
         (STATUS_FAILED, "Failed"),
+        (STATUS_CANCELLED, "Cancelled"),
     ]
 
     logsheet = models.OneToOneField(
@@ -1040,6 +1042,9 @@ class FinalizationEmailOutbox(models.Model):
     last_error = models.TextField(blank=True)
     queued_at = models.DateTimeField(auto_now_add=True)
     processed_at = models.DateTimeField(null=True, blank=True)
+    delivered_keys = models.JSONField(default=list, blank=True)
+    generation = models.PositiveIntegerField(default=1)
+    claimed_until = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["queued_at"]

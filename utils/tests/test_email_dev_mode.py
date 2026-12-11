@@ -1,6 +1,6 @@
 """Tests for the dev mode email utility."""
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.test import TestCase, override_settings
 
@@ -317,6 +317,31 @@ class DevModeEmailMultiAlternativesTests(TestCase):
         )
 
         self.assertEqual(msg.from_email, "noreply@example.com")
+
+    @override_settings(EMAIL_DEV_MODE=False)
+    @patch("utils.email.get_connection")
+    def test_reply_to_preserves_explicit_smtp_credentials(self, mock_get_connection):
+        connection = Mock()
+        connection.send_messages.return_value = 1
+        mock_get_connection.return_value = connection
+
+        sent = send_mail(
+            subject="Test",
+            message="Body",
+            from_email="from@example.com",
+            recipient_list=["user@example.com"],
+            auth_user="smtp-user",
+            auth_password="smtp-password",
+            reply_to=["replies@example.com"],
+        )
+
+        self.assertEqual(sent, 1)
+        mock_get_connection.assert_called_once_with(
+            username="smtp-user",
+            password="smtp-password",
+            fail_silently=False,
+        )
+        connection.send_messages.assert_called_once()
 
 
 class SendMassMailTests(TestCase):

@@ -2,6 +2,7 @@ from datetime import date
 from unittest.mock import patch
 
 import pytest
+from django.test import override_settings
 from django.urls import reverse
 
 from logsheet.models import AircraftMeister, Glider, MaintenanceIssue, Towplane
@@ -9,7 +10,7 @@ from members.models import Member
 from notifications.models import Notification
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_maintenance_issue_create_notifies_meisters_immediately():
     """Issue #463: Notifications should be sent immediately on issue creation,
     not waiting for logsheet finalization.
@@ -50,9 +51,9 @@ def test_maintenance_issue_create_notifies_meisters_immediately():
     assert reverse("logsheet:maintenance_issues") in (n.url or "")
 
 
-@pytest.mark.django_db
-def test_maintenance_issue_sends_email_immediately():
-    """Issue #463: Email should be sent immediately when maintenance issue is created."""
+@pytest.mark.django_db(transaction=True)
+def test_maintenance_issue_sends_email_after_commit(django_capture_on_commit_callbacks):
+    """Issue #463: Send the notice after the issue transaction commits."""
     from logsheet.models import Airfield, Logsheet
 
     meister = Member.objects.create(
@@ -71,7 +72,11 @@ def test_maintenance_issue_sends_email_immediately():
         finalized=False,
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         # Create an issue - should send email immediately
         MaintenanceIssue.objects.create(
             glider=glider,
@@ -97,8 +102,10 @@ def test_maintenance_issue_sends_email_immediately():
         assert "landing gear issue" in call_kwargs["html_message"]
 
 
-@pytest.mark.django_db
-def test_maintenance_issue_email_squawk_no_grounded_prefix():
+@pytest.mark.django_db(transaction=True)
+def test_maintenance_issue_email_squawk_no_grounded_prefix(
+    django_capture_on_commit_callbacks,
+):
     """Verify squawk (non-grounded) issues send emails without GROUNDED prefix."""
     from logsheet.models import Airfield, Logsheet
 
@@ -114,7 +121,11 @@ def test_maintenance_issue_email_squawk_no_grounded_prefix():
         finalized=False,
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         MaintenanceIssue.objects.create(
             glider=glider,
             reported_by=meister,
@@ -130,7 +141,7 @@ def test_maintenance_issue_email_squawk_no_grounded_prefix():
         assert "GROUNDED" not in call_kwargs["subject"]
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_maintenance_issue_resolve_notifies_meisters():
     from logsheet.models import Airfield, Logsheet
 
@@ -174,7 +185,7 @@ def test_maintenance_issue_resolve_notifies_meisters():
     assert reverse("logsheet:maintenance_issues") in (n.url or "")
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_maintenance_notification_dedupe():
     """Test that duplicate notifications are not created for identical issues."""
     from logsheet.models import Airfield, Logsheet
@@ -220,7 +231,7 @@ def test_maintenance_notification_dedupe():
     ), f"Expected 1 notification due to deduplication, got {notes.count()}"
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_maintenance_issue_no_email_when_no_meisters():
     """Verify no email is sent when there are no meisters assigned to the aircraft."""
     from logsheet.models import Airfield, Logsheet
@@ -280,8 +291,10 @@ def _seed_site_config(domain="demo.manage2soar.com"):
         config.save()
 
 
-@pytest.mark.django_db
-def test_towplane_issue_notifies_towpilot_mailing_list():
+@pytest.mark.django_db(transaction=True)
+def test_towplane_issue_notifies_towpilot_mailing_list(
+    django_capture_on_commit_callbacks,
+):
     """Issue #1155: a mailing list composed solely of towpilots gets one email."""
     from logsheet.models import Airfield, Logsheet
     from siteconfig.models import MailingList, MailingListCriterion
@@ -308,7 +321,11 @@ def test_towplane_issue_notifies_towpilot_mailing_list():
         log_date=date(2025, 10, 22), airfield=airfield, created_by=towpilot
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         MaintenanceIssue.objects.create(
             towplane=towplane,
             reported_by=towpilot,
@@ -328,8 +345,179 @@ def test_towplane_issue_notifies_towpilot_mailing_list():
     ).exists()
 
 
-@pytest.mark.django_db
-def test_towplane_issue_notifies_individual_towpilots_without_list():
+@pytest.mark.django_db(transaction=True)
+@override_settings(EMAIL_HOST="mail.smtp2go.com")
+def test_towplane_issue_uses_individual_recipients_with_smtp2go(
+    django_capture_on_commit_callbacks,
+):
+    """SMTP2GO's rewritten sender cannot use the protected public alias."""
+    from logsheet.models import Airfield, Logsheet
+    from siteconfig.models import MailingList, MailingListCriterion
+
+    _seed_active_membership()
+    _seed_site_config()
+    MailingList.objects.create(
+        name="towpilots",
+        description="Tow pilots",
+        is_active=True,
+        criteria=[MailingListCriterion.TOWPILOT],
+    )
+    towpilot = Member.objects.create(
+        username="tp_smtp2go",
+        email="tp_smtp2go@example.com",
+        membership_status="Full Member",
+        is_active=True,
+        towpilot=True,
+    )
+    invalid_towpilot = Member.objects.create(
+        username="tp_smtp2go_invalid",
+        email="invalid'address@example.com",
+        membership_status="Full Member",
+        is_active=True,
+        towpilot=True,
+    )
+    second_towpilot = Member.objects.create(
+        username="tp_smtp2go_second",
+        email="second@example.com",
+        membership_status="Full Member",
+        is_active=True,
+        towpilot=True,
+    )
+    towplane = Towplane.objects.create(name="Club C-172", n_number="NTOWH")
+    airfield = Airfield.objects.create(name="Relay Field", identifier="TRLY")
+    logsheet = Logsheet.objects.create(
+        log_date=date(2025, 10, 22), airfield=airfield, created_by=towpilot
+    )
+
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection") as mock_get_connection,
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
+        MaintenanceIssue.objects.create(
+            towplane=towplane,
+            reported_by=towpilot,
+            logsheet=logsheet,
+            description="rudder cable wear",
+            grounded=False,
+        )
+
+    assert {
+        call.kwargs["recipient_list"][0] for call in mock_send_mail.call_args_list
+    } == {"tp_smtp2go@example.com", "second@example.com"}
+    connection = mock_get_connection.return_value.__enter__.return_value
+    assert mock_get_connection.call_count == 1
+    assert all(
+        call.kwargs["connection"] is connection
+        for call in mock_send_mail.call_args_list
+    )
+    assert Notification.objects.filter(
+        user=invalid_towpilot,
+        dismissed=False,
+        message__contains="rudder cable wear",
+    ).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_maintenance_email_reopens_connection_after_smtp_disconnect():
+    from smtplib import SMTPServerDisconnected
+    from unittest.mock import Mock
+
+    from logsheet.models import Airfield, Logsheet
+    from logsheet.signals import _send_maintenance_issue_emails_after_commit
+
+    reporter = Member.objects.create(username="smtp_reporter", email="r@example.com")
+    glider = Glider.objects.create(make="DG", model="100", n_number="NSMTP")
+    airfield = Airfield.objects.create(name="SMTP Field", identifier="SMPT")
+    logsheet = Logsheet.objects.create(
+        log_date=date(2025, 10, 23), airfield=airfield, created_by=reporter
+    )
+    issue = MaintenanceIssue.objects.create(
+        glider=glider,
+        reported_by=reporter,
+        logsheet=logsheet,
+        description="elevator hinge inspection",
+        grounded=False,
+    )
+    connection = Mock()
+    connection_context = Mock()
+    connection_context.__enter__ = Mock(return_value=connection)
+    connection_context.__exit__ = Mock(return_value=False)
+
+    with (
+        patch("logsheet.signals.get_connection", return_value=connection_context),
+        patch(
+            "logsheet.signals._render_maintenance_issue_email",
+            return_value=("Subject", "Body", "<p>Body</p>"),
+        ),
+        patch(
+            "logsheet.signals.send_mail",
+            side_effect=[SMTPServerDisconnected("socket closed"), 1],
+        ) as mock_send_mail,
+    ):
+        _send_maintenance_issue_emails_after_commit(
+            issue.pk, [["first@example.com"], ["second@example.com"]]
+        )
+
+    assert connection.close.call_count == 1
+    assert connection.open.call_count == 2
+    assert mock_send_mail.call_count == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_maintenance_email_resets_connection_after_failed_open():
+    from smtplib import SMTPAuthenticationError
+    from unittest.mock import Mock
+
+    from logsheet.models import Airfield, Logsheet
+    from logsheet.signals import _send_maintenance_issue_emails_after_commit
+
+    reporter = Member.objects.create(
+        username="smtp_auth_reporter", email="r2@example.com"
+    )
+    glider = Glider.objects.create(make="DG", model="200", n_number="NAUTH")
+    airfield = Airfield.objects.create(name="Auth Field", identifier="AUTH")
+    logsheet = Logsheet.objects.create(
+        log_date=date(2025, 10, 24), airfield=airfield, created_by=reporter
+    )
+    issue = MaintenanceIssue.objects.create(
+        glider=glider,
+        reported_by=reporter,
+        logsheet=logsheet,
+        description="trim tab inspection",
+        grounded=False,
+    )
+    connection = Mock()
+    connection.open.side_effect = [
+        SMTPAuthenticationError(535, b"authentication failed"),
+        None,
+    ]
+    connection_context = Mock()
+    connection_context.__enter__ = Mock(return_value=connection)
+    connection_context.__exit__ = Mock(return_value=False)
+
+    with (
+        patch("logsheet.signals.get_connection", return_value=connection_context),
+        patch(
+            "logsheet.signals._render_maintenance_issue_email",
+            return_value=("Subject", "Body", "<p>Body</p>"),
+        ),
+        patch("logsheet.signals.send_mail", return_value=1) as mock_send_mail,
+    ):
+        _send_maintenance_issue_emails_after_commit(
+            issue.pk, [["first@example.com"], ["second@example.com"]]
+        )
+
+    connection.close.assert_called_once()
+    assert connection.open.call_count == 2
+    assert mock_send_mail.call_count == 1
+    assert mock_send_mail.call_args.kwargs["recipient_list"] == ["second@example.com"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_towplane_issue_notifies_individual_towpilots_without_list(
+    django_capture_on_commit_callbacks,
+):
     """Issue #1155: without a towpilot list, each towpilot is emailed directly."""
     from logsheet.models import Airfield, Logsheet
 
@@ -341,13 +529,24 @@ def test_towplane_issue_notifies_individual_towpilots_without_list():
         is_active=True,
         towpilot=True,
     )
+    quoted_email_towpilot = Member.objects.create(
+        username="tp_ind_quoted",
+        email="o'connor@example.com",
+        membership_status="Full Member",
+        is_active=True,
+        towpilot=True,
+    )
     towplane = Towplane.objects.create(name="Club C-150", n_number="NTOWB")
     airfield = Airfield.objects.create(name="Ind Field", identifier="TIND")
     logsheet = Logsheet.objects.create(
         log_date=date(2025, 10, 22), airfield=airfield, created_by=towpilot
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         MaintenanceIssue.objects.create(
             towplane=towplane,
             reported_by=towpilot,
@@ -356,14 +555,20 @@ def test_towplane_issue_notifies_individual_towpilots_without_list():
             grounded=False,
         )
 
-    mock_send_mail.assert_called_once()
-    assert mock_send_mail.call_args[1]["recipient_list"] == ["tp_ind@example.com"]
+    assert {
+        call.kwargs["recipient_list"][0] for call in mock_send_mail.call_args_list
+    } == {"tp_ind@example.com", "o'connor@example.com"}
     assert Notification.objects.filter(
         user=towpilot, dismissed=False, message__contains="low oil pressure"
     ).exists()
+    assert Notification.objects.filter(
+        user=quoted_email_towpilot,
+        dismissed=False,
+        message__contains="low oil pressure",
+    ).exists()
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_towplane_issue_skips_disabled_towpilot_in_individual_fallback():
     """Issue #1155: a disabled towpilot with an active membership status is
     excluded from the individual fallback, matching get_subscribers()."""
@@ -397,8 +602,10 @@ def test_towplane_issue_skips_disabled_towpilot_in_individual_fallback():
     assert not Notification.objects.filter(user=disabled_towpilot).exists()
 
 
-@pytest.mark.django_db
-def test_towplane_issue_skips_mixed_audience_mailing_list():
+@pytest.mark.django_db(transaction=True)
+def test_towplane_issue_skips_mixed_audience_mailing_list(
+    django_capture_on_commit_callbacks,
+):
     """Issue #1155: a list with non-towpilot subscribers is not towpilot-only."""
     from logsheet.models import Airfield, Logsheet
     from siteconfig.models import MailingList, MailingListCriterion
@@ -432,7 +639,11 @@ def test_towplane_issue_skips_mixed_audience_mailing_list():
         log_date=date(2025, 10, 22), airfield=airfield, created_by=towpilot
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         MaintenanceIssue.objects.create(
             towplane=towplane,
             reported_by=towpilot,
@@ -454,8 +665,10 @@ def test_towplane_issue_skips_mixed_audience_mailing_list():
     ).exists()
 
 
-@pytest.mark.django_db
-def test_towplane_issue_without_meisters_still_notifies_towpilot():
+@pytest.mark.django_db(transaction=True)
+def test_towplane_issue_without_meisters_still_notifies_towpilot(
+    django_capture_on_commit_callbacks,
+):
     """Issue #1155: no meisters assigned must not suppress the towpilot notice."""
     from logsheet.models import Airfield, Logsheet
 
@@ -474,7 +687,11 @@ def test_towplane_issue_without_meisters_still_notifies_towpilot():
         log_date=date(2025, 10, 22), airfield=airfield, created_by=towpilot
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         MaintenanceIssue.objects.create(
             towplane=towplane,
             reported_by=towpilot,
@@ -490,7 +707,7 @@ def test_towplane_issue_without_meisters_still_notifies_towpilot():
     ).exists()
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_glider_issue_does_not_notify_towpilot_audience():
     """Issue #1155: the towpilot audience only applies to towplane issues."""
     from logsheet.models import Airfield, Logsheet
@@ -529,8 +746,10 @@ def test_glider_issue_does_not_notify_towpilot_audience():
     assert not Notification.objects.filter(user=towpilot, dismissed=False).exists()
 
 
-@pytest.mark.django_db
-def test_towplane_issue_uses_full_audience_list_over_subset_list():
+@pytest.mark.django_db(transaction=True)
+def test_towplane_issue_uses_full_audience_list_over_subset_list(
+    django_capture_on_commit_callbacks,
+):
     """Issue #1155: a list whose subscribers are only a SUBSET of towpilots
     (e.g. a treasurer who also tows) must not shadow the list that reaches
     the full towpilot audience."""
@@ -577,7 +796,11 @@ def test_towplane_issue_uses_full_audience_list_over_subset_list():
         log_date=date(2025, 10, 22), airfield=airfield, created_by=treasurer_towpilot
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         MaintenanceIssue.objects.create(
             towplane=towplane,
             reported_by=treasurer_towpilot,
@@ -602,8 +825,10 @@ def test_towplane_issue_uses_full_audience_list_over_subset_list():
     ).exists()
 
 
-@pytest.mark.django_db
-def test_towplane_issue_individual_fallback_when_only_subset_list():
+@pytest.mark.django_db(transaction=True)
+def test_towplane_issue_individual_fallback_when_only_subset_list(
+    django_capture_on_commit_callbacks,
+):
     """Issue #1155: when no list reaches the full towpilot audience, the
     individual fallback must still reach every towpilot."""
     from logsheet.models import Airfield, Logsheet
@@ -639,7 +864,11 @@ def test_towplane_issue_individual_fallback_when_only_subset_list():
         log_date=date(2025, 10, 22), airfield=airfield, created_by=treasurer_towpilot
     )
 
-    with patch("logsheet.signals.send_mail") as mock_send_mail:
+    with (
+        django_capture_on_commit_callbacks(execute=True),
+        patch("logsheet.signals.get_connection"),
+        patch("logsheet.signals.send_mail") as mock_send_mail,
+    ):
         MaintenanceIssue.objects.create(
             towplane=towplane,
             reported_by=treasurer_towpilot,

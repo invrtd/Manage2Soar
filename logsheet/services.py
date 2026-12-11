@@ -167,5 +167,5 @@ def finalize_logsheet_financials(
         revised_by=actor,
         note="Logsheet finalized",
     )
-    transaction.on_commit(lambda: enqueue_summary(locked_logsheet.pk))
+    enqueue_summary(locked_logsheet.pk)
     return True

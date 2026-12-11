@@ -1770,7 +1770,7 @@ def test_non_us_form_allows_blank_state_and_zip():
 
 
 @pytest.mark.django_db
-def test_membership_application_rejects_an_existing_member_email():
+def test_membership_application_does_not_disclose_existing_member_email():
     Member.objects.create_user(
         username="existing_application_email",
         email="john@example.com",
@@ -1778,8 +1778,8 @@ def test_membership_application_rejects_an_existing_member_email():
 
     form = MembershipApplicationForm(data=_valid_application_form_data())
 
-    assert not form.is_valid()
-    assert "already registered" in str(form.errors["email"])
+    assert form.is_valid(), form.errors
+    assert form.cleaned_data["email"] == "john@example.com"
 
 
 @pytest.mark.django_db

@@ -1,6 +1,9 @@
 import logging
+from contextlib import suppress
 
 from django.conf import settings
+from django.core.mail import get_connection
+from django.db import transaction
 from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 from django.template.loader import render_to_string
@@ -13,7 +16,11 @@ from utils.email_helpers import get_absolute_club_logo_url
 from utils.url_helpers import build_absolute_url, get_canonical_url
 
 from .models import Flight, MaintenanceIssue
-from .utils.finalization_email import _normalize_members_alias_domain
+from .utils.finalization_email import (
+    _ALIAS_RECIPIENT_PATTERN,
+    _normalize_members_alias_domain,
+    _smtp_connection_closed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,18 +51,7 @@ def _get_club_config():
     return SiteConfiguration.objects.first()
 
 
-def _send_maintenance_issue_email(issue, recipient_emails):
-    """Send email notification about a new maintenance issue.
-
-    Issue #463: Send maintenance issue emails immediately when created,
-    rather than waiting for logsheet finalization.
-    Issue #1155: Accepts a plain list of recipient email addresses so the
-    same email can be delivered to meisters, a towpilots mailing list, or
-    individual towpilot members.
-    """
-    if not recipient_emails:
-        return
-
+def _render_maintenance_issue_email(issue):
     config = _get_club_config()
     aircraft = issue.glider or issue.towplane
     aircraft_type = "Glider" if issue.glider else "Towplane"
@@ -82,7 +78,6 @@ def _send_maintenance_issue_email(issue, recipient_emails):
         "maintenance_url": maintenance_url,
     }
 
-    # Render email templates
     html_message = render_to_string(
         "logsheet/emails/maintenance_issue_notification.html", context
     )
@@ -90,8 +85,21 @@ def _send_maintenance_issue_email(issue, recipient_emails):
         "logsheet/emails/maintenance_issue_notification.txt", context
     )
 
-    # Build recipient list
+    subject_prefix = "⚠️ GROUNDED: " if issue.grounded else "🔧 "
+    club_name = config.club_name if config else "Club"
+    subject = f"{subject_prefix}[{club_name}] Maintenance Issue - {aircraft}"
+    return subject, text_message, html_message
+
+
+def _send_maintenance_issue_email(
+    issue, recipient_emails, *, connection=None, rendered=None
+):
+    """Send one maintenance notice to the supplied recipients."""
+    if not recipient_emails:
+        return
+
     recipient_emails = [email for email in recipient_emails if email]
+    aircraft = issue.glider or issue.towplane
 
     if not recipient_emails:
         logger.warning(
@@ -100,10 +108,9 @@ def _send_maintenance_issue_email(issue, recipient_emails):
         )
         return
 
-    # Build subject line
-    subject_prefix = "⚠️ GROUNDED: " if issue.grounded else "🔧 "
-    club_name = config.club_name if config else "Club"
-    subject = f"{subject_prefix}[{club_name}] Maintenance Issue - {aircraft}"
+    subject, text_message, html_message = rendered or _render_maintenance_issue_email(
+        issue
+    )
 
     try:
         send_mail(
@@ -113,6 +120,7 @@ def _send_maintenance_issue_email(issue, recipient_emails):
             recipient_list=recipient_emails,
             html_message=html_message,
             fail_silently=False,
+            connection=connection,
         )
         logger.info(
             "Sent maintenance issue email for %s to %d recipient(s)",
@@ -120,8 +128,42 @@ def _send_maintenance_issue_email(issue, recipient_emails):
             len(recipient_emails),
         )
     except Exception as e:
+        if connection is not None and _smtp_connection_closed(e):
+            with suppress(Exception):
+                connection.close()
         logger.exception(
             "Failed to send maintenance issue email for %s: %s", aircraft, e
+        )
+
+
+def _send_maintenance_issue_emails_after_commit(issue_id, recipient_batches):
+    """Send maintenance notices after commit on one bounded SMTP connection."""
+    from .models import MaintenanceIssue
+
+    try:
+        issue = MaintenanceIssue.objects.select_related(
+            "glider", "towplane", "reported_by", "logsheet"
+        ).get(pk=issue_id)
+        rendered = _render_maintenance_issue_email(issue)
+        timeout = getattr(settings, "EMAIL_TIMEOUT", 30)
+        with get_connection(timeout=timeout) as connection:
+            for recipients in recipient_batches:
+                try:
+                    connection.open()
+                except Exception:
+                    with suppress(Exception):
+                        connection.close()
+                    logger.exception(
+                        "Could not reopen SMTP connection for maintenance issue %s",
+                        issue_id,
+                    )
+                    continue
+                _send_maintenance_issue_email(
+                    issue, recipients, connection=connection, rendered=rendered
+                )
+    except Exception:
+        logger.exception(
+            "Failed to process tow pilot maintenance email for issue %s", issue_id
         )
 
 
@@ -137,7 +179,8 @@ def _resolve_towpilot_audience():
     members when no such list exists or no site domain is configured.
 
     Returns:
-        tuple[list | None, list[Member]]: (mailing-list email or None, member list)
+        tuple[str | None, list[Member], list[str]]: alias email, full notification
+        audience, and direct email recipients
     """
     from logsheet.forms import get_active_members_with_role
 
@@ -159,6 +202,9 @@ def _resolve_towpilot_audience():
     )
     audience_ids = {member.id for member in audience_members}
 
+    relay_host = settings.EMAIL_HOST.lower().rstrip(".")
+    direct_delivery = not domain or relay_host == "mail.smtp2go.com"
+
     if audience_ids:
         for mailing_list in MailingList.objects.filter(is_active=True).order_by(
             "sort_order", "name"
@@ -166,14 +212,24 @@ def _resolve_towpilot_audience():
             subscribers = list(mailing_list.get_subscribers())
             if {subscriber.id for subscriber in subscribers} != audience_ids:
                 continue
-            if domain:
-                return f"{mailing_list.name}@{domain}", subscribers
-            # List exists but no domain is configured: notify its members directly.
-            return None, subscribers
+            if not direct_delivery:
+                return f"{mailing_list.name}@{domain}", subscribers, []
+            # SMTP2GO rewrites the sender, and a missing domain prevents use of
+            # the local alias. Return the complete audience here; filtering is
+            # applied only to its email recipients below, so in-app alerts stay
+            # available to members with legacy-invalid addresses.
+            direct_recipients = [
+                member.email
+                for member in subscribers
+                if _ALIAS_RECIPIENT_PATTERN.fullmatch(member.email or "")
+            ]
+            return None, subscribers, direct_recipients
 
     if audience_members:
-        return None, audience_members
-    return None, []
+        # No published list is being substituted, so preserve the existing
+        # direct-recipient behavior for addresses outside Postfix map syntax.
+        return None, audience_members, [member.email for member in audience_members]
+    return None, [], []
 
 
 @receiver(post_save, sender=MaintenanceIssue)
@@ -203,9 +259,9 @@ def notify_meisters_on_issue(sender, instance, created, **kwargs):
             meister_emails = [
                 member.email for member in meister_members if member.email
             ]
+            recipient_batches = []
             if meister_emails:
-                # Send email notification immediately (Issue #463)
-                _send_maintenance_issue_email(instance, meister_emails)
+                recipient_batches.append(meister_emails)
 
             # Also create in-app notifications
             message = f"Maintenance issue reported for {instance.glider or instance.towplane}: {instance.description[:100]}"
@@ -221,13 +277,13 @@ def notify_meisters_on_issue(sender, instance, created, **kwargs):
             # immediately (mailing list of tow pilots when one exists,
             # otherwise each active towpilot individually).
             if instance.towplane and not instance.glider:
-                list_email, audience_members = _resolve_towpilot_audience()
+                list_email, audience_members, direct_recipients = (
+                    _resolve_towpilot_audience()
+                )
                 if list_email:
-                    _send_maintenance_issue_email(instance, [list_email])
-                elif audience_members:
-                    for member in audience_members:
-                        if member.email:
-                            _send_maintenance_issue_email(instance, [member.email])
+                    recipient_batches.append([list_email])
+                elif direct_recipients:
+                    recipient_batches.extend([[email] for email in direct_recipients])
                 else:
                     logger.warning(
                         "No towpilot audience available for towplane issue on %s",
@@ -235,6 +291,13 @@ def notify_meisters_on_issue(sender, instance, created, **kwargs):
                     )
                 for member in audience_members:
                     _create_notification_if_not_exists(member, message, url=url)
+            if recipient_batches:
+                transaction.on_commit(
+                    lambda issue_id=instance.pk, batches=recipient_batches: _send_maintenance_issue_emails_after_commit(
+                        issue_id, batches
+                    ),
+                    using=instance._state.db,
+                )
             return
 
         # On update: notify when issue is resolved (resolved field flips to True)

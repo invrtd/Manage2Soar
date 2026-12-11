@@ -52,6 +52,8 @@ class Command(BaseCronJobCommand):
         for outbox_id in outbox_ids:
             if monotonic() >= finalization_deadline:
                 break
-            _process_finalization_email_outbox_job(outbox_id)
+            _process_finalization_email_outbox_job(
+                outbox_id, deadline=finalization_deadline
+            )
 
         process_split_email_outbox(limit, deadline=deadline)

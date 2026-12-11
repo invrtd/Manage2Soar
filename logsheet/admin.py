@@ -3,6 +3,7 @@ from datetime import timedelta
 from django import forms
 from django.contrib import admin
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.utils import timezone
 from django.utils.html import format_html
 
@@ -481,6 +482,24 @@ class LogsheetAdmin(AdminHelperMixin, admin.ModelAdmin):
     admin_helper_message = (
         "Logsheets: daily operation records. Finalizing a log locks it from edits."
     )
+
+    def save_model(self, request, obj, form, change):
+        with transaction.atomic():
+            previous_finalized = None
+            if change:
+                previous_finalized = (
+                    Logsheet.objects.select_for_update()
+                    .filter(pk=obj.pk)
+                    .values_list("finalized", flat=True)
+                    .first()
+                )
+            super().save_model(request, obj, form, change)
+            if previous_finalized is True and not obj.finalized:
+                from logsheet.utils.finalization_email import (
+                    cancel_finalization_summary_email_job,
+                )
+
+                cancel_finalization_summary_email_job(obj.pk)
 
 
 # Admin configuration for LogsheetTowplane objects

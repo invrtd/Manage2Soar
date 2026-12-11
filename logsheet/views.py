@@ -88,7 +88,10 @@ from .models import (
 from .permissions import has_logsheet_finance_access, has_stats_dump_export_access
 from .services import finalize_logsheet_financials
 from .utils.aircraft import get_available_gliders
-from .utils.finalization_email import enqueue_finalization_summary_email_job
+from .utils.finalization_email import (
+    cancel_finalization_summary_email_job,
+    enqueue_finalization_summary_email_job,
+)
 from .utils.flight_charges import effective_rental_cost as _effective_rental_cost
 from .utils.flight_charges import (
     get_billing_allocations,
@@ -2075,14 +2078,18 @@ def manage_logsheet(request, pk):
                 return redirect("logsheet:manage", pk=logsheet.pk)
 
             if can_unfinalize_logsheet(request.user, logsheet):
-                logsheet.finalized = False
-                logsheet.save()
-
-                RevisionLog.objects.create(
-                    logsheet=logsheet,
-                    revised_by=request.user,
-                    note="Logsheet returned to revised state",
-                )
+                with transaction.atomic():
+                    locked_logsheet = Logsheet.objects.select_for_update().get(
+                        pk=logsheet.pk
+                    )
+                    locked_logsheet.finalized = False
+                    locked_logsheet.save(update_fields=["finalized"])
+                    cancel_finalization_summary_email_job(locked_logsheet.pk)
+                    RevisionLog.objects.create(
+                        logsheet=locked_logsheet,
+                        revised_by=request.user,
+                        note="Logsheet returned to revised state",
+                    )
 
             else:
                 treasurer_title = get_role_title("treasurer")

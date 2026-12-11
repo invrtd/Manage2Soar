@@ -15,7 +15,12 @@ to all active members with:
 import ipaddress
 import logging
 import re
+from contextlib import suppress
+from datetime import timedelta
+from hashlib import sha256
 from html.parser import HTMLParser
+from smtplib import SMTPRecipientsRefused, SMTPResponseException, SMTPServerDisconnected
+from time import monotonic
 from urllib.parse import unquote, urlparse
 
 import bleach
@@ -24,12 +29,13 @@ from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.mail import get_connection
 from django.db import transaction
+from django.db.models import F
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.formats import date_format as django_date_format
 
-from logsheet.models import FinalizationEmailOutbox
+from logsheet.models import FinalizationEmailOutbox, Logsheet
 from members.models import Member
 from members.utils.membership import get_active_membership_statuses
 from siteconfig.models import MailingList, SiteConfiguration
@@ -42,6 +48,20 @@ logger = logging.getLogger(__name__)
 
 class FinalizationEmailDeliveryError(Exception):
     """Raised when delivery fails while processing durable outbox jobs."""
+
+
+class FinalizationEmailDeadlineError(FinalizationEmailDeliveryError):
+    """Raised when a summary batch must yield to the worker time budget."""
+
+
+def _smtp_connection_closed(exc):
+    if isinstance(exc, (SMTPServerDisconnected, ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, SMTPResponseException):
+        return exc.smtp_code == 421
+    if isinstance(exc, SMTPRecipientsRefused):
+        return any(code == 421 for code, _ in exc.recipients.values())
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -668,15 +688,37 @@ def _normalize_members_alias_domain(domain_name: str | None) -> str:
     return ""
 
 
+# Match the deployed alias publisher's recipient syntax.
+_ALIAS_RECIPIENT_PATTERN = re.compile(
+    r"[a-zA-Z0-9]([a-zA-Z0-9._%+-]*[a-zA-Z0-9+-])?"
+    r"@[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}"
+)
+
+
 def _get_finalization_recipients(config):
     """Resolve recipients for finalization summary delivery."""
     domain_name = _normalize_members_alias_domain(getattr(config, "domain_name", ""))
-    members_list_exists = MailingList.objects.filter(
+    members_list = MailingList.objects.filter(
         is_active=True,
-        name__iexact="members",
-    ).exists()
+        name="members",
+    ).first()
 
-    if members_list_exists and domain_name:
+    if members_list and settings.EMAIL_HOST.lower().rstrip(".") == "mail.smtp2go.com":
+        # The relay rewrites the envelope sender, so public Postfix submission
+        # can reject the members alias. Keep its audience without reopening it.
+        subscribers = members_list.get_subscriber_emails()
+        return (
+            sorted(
+                {
+                    address
+                    for address in subscribers
+                    if _ALIAS_RECIPIENT_PATTERN.fullmatch(address)
+                }
+            ),
+            "individual",
+        )
+
+    if members_list and domain_name:
         return [f"members@{domain_name}"], "mailing-list"
 
     # Fallback: deliver directly to active members when no members@ list
@@ -695,13 +737,28 @@ def _get_finalization_recipients(config):
     return recipients, "individual"
 
 
-def send_finalization_summary_email(logsheet, raise_on_failure=False):
+def _get_finalization_reply_to(config):
+    """Route replies to the club members list when it is configured."""
+    domain_name = _normalize_members_alias_domain(getattr(config, "domain_name", ""))
+    members_list_exists = MailingList.objects.filter(
+        is_active=True,
+        name="members",
+    ).exists()
+    if members_list_exists and domain_name:
+        return [f"members@{domain_name}"]
+    return []
+
+
+def send_finalization_summary_email(
+    logsheet, raise_on_failure=False, *, outbox=None, deadline=None
+):
     """
     Send the post-finalization HTML summary email.
 
     Delivery target selection:
-    1. If an active ``MailingList`` named ``members`` is configured and the
-       site has a domain name, send one email to ``members@<domain>``.
+    1. If an active ``MailingList`` named ``members`` is configured, use its
+       subscribers directly with SMTP2GO or its alias with other SMTP services
+       when the site has a domain name.
     2. Otherwise, fall back to one-email-per-active-member delivery.
 
     Called after a logsheet is finalized. By default failures are logged and
@@ -722,8 +779,11 @@ def send_finalization_summary_email(logsheet, raise_on_failure=False):
         from_email = _get_from_email(config)
 
         recipients, delivery_mode = _get_finalization_recipients(config)
+        reply_to = _get_finalization_reply_to(config)
 
         if not recipients:
+            if raise_on_failure:
+                raise FinalizationEmailDeliveryError("No summary email recipients.")
             logger.warning(
                 "Finalization email for logsheet %s: no active members with email found, skipping.",
                 logsheet.pk,
@@ -751,32 +811,92 @@ def send_finalization_summary_email(logsheet, raise_on_failure=False):
             "logsheet/emails/logsheet_summary_email.txt", context
         )
 
-        dev_mode, _ = get_dev_mode_info()
+        dev_mode, redirect_to = get_dev_mode_info()
         recipient_batches = (
             [recipients] if dev_mode else [[recipient] for recipient in recipients]
         )
         if dev_mode:
             delivery_mode = f"{delivery_mode}-dev-mode-batch"
 
+        delivered_keys = set(outbox.delivered_keys) if outbox else set()
+        current_job = (
+            FinalizationEmailOutbox.objects.filter(
+                pk=outbox.pk,
+                generation=outbox.generation,
+                attempt_count=outbox.attempt_count,
+            )
+            if outbox
+            else None
+        )
+        pending_batches = []
+        for batch in recipient_batches:
+            # Test-mode delivery must never count as delivery to a real recipient.
+            key_parts = ["dev", *redirect_to, *batch] if dev_mode else ["live", *batch]
+            key = sha256("\0".join(key_parts).encode()).hexdigest()
+            if key not in delivered_keys:
+                pending_batches.append((key, batch))
+        if not pending_batches:
+            return (0, 0)
+        if deadline is not None and monotonic() >= deadline:
+            raise FinalizationEmailDeadlineError(
+                "Summary delivery will resume next run."
+            )
+
         sent_count = 0
         failure_count = 0
         # Open one SMTP connection for the batch or individual member sends.
-        with get_connection() as connection:
-            for recipient_list in recipient_batches:
+        with get_connection(
+            timeout=getattr(settings, "EMAIL_TIMEOUT", 30)
+        ) as connection:
+            for key, recipient_list in pending_batches:
+                if current_job is not None and not current_job.exists():
+                    break
+                if deadline is not None and monotonic() >= deadline:
+                    raise FinalizationEmailDeadlineError(
+                        "Summary delivery will resume next run."
+                    )
                 # Individual mode sends one-per-member so addresses are not
                 # disclosed to each other via To:. In dev mode, send one
                 # redirected copy with all original recipients in its subject.
                 try:
-                    send_mail(
+                    connection.open()
+                except Exception:
+                    with suppress(Exception):
+                        connection.close()
+                    failure_count += 1
+                    logger.exception(
+                        "Failed to open SMTP connection for finalization summary "
+                        "for logsheet %s.",
+                        logsheet.pk,
+                    )
+                    continue
+                if deadline is not None and monotonic() >= deadline:
+                    raise FinalizationEmailDeadlineError(
+                        "Summary delivery will resume next run."
+                    )
+                if current_job is not None and not current_job.exists():
+                    break
+                try:
+                    delivered = send_mail(
                         subject=subject,
                         message=text_message,
                         from_email=from_email,
                         recipient_list=recipient_list,
+                        reply_to=reply_to,
                         html_message=html_message,
                         connection=connection,
                     )
+                    if delivered == 0:
+                        raise FinalizationEmailDeliveryError(
+                            "Email backend reported no delivery."
+                        )
                     sent_count += 1
-                except Exception:
+                except FinalizationEmailDeadlineError:
+                    raise
+                except Exception as exc:
+                    if _smtp_connection_closed(exc):
+                        with suppress(OSError):
+                            connection.close()
                     failure_count += 1
                     logger.exception(
                         "Failed to send finalization summary email for logsheet %s "
@@ -784,6 +904,10 @@ def send_finalization_summary_email(logsheet, raise_on_failure=False):
                         logsheet.pk,
                         len(recipient_list),
                     )
+                else:
+                    if current_job is not None:
+                        outbox.delivered_keys.append(key)
+                        current_job.update(delivered_keys=outbox.delivered_keys)
         logger.info(
             "Finalization summary email for logsheet %s: mode=%s sent %d email(s), "
             "%d failure(s).",
@@ -807,37 +931,72 @@ def send_finalization_summary_email(logsheet, raise_on_failure=False):
         return (0, 1)
 
 
-def _process_finalization_email_outbox_job(outbox_id):
+def _process_finalization_email_outbox_job(outbox_id, *, deadline):
     """Process one durable outbox entry and send its summary email."""
+    current_job = None
     try:
         with transaction.atomic():
-            outbox = (
-                FinalizationEmailOutbox.objects.select_for_update()
-                .select_related("logsheet")
-                .get(pk=outbox_id)
+            outbox = FinalizationEmailOutbox.objects.select_for_update().get(
+                pk=outbox_id
             )
-            if outbox.status == FinalizationEmailOutbox.STATUS_SENT:
+            now = timezone.now()
+            if outbox.status not in (
+                FinalizationEmailOutbox.STATUS_PENDING,
+                FinalizationEmailOutbox.STATUS_FAILED,
+            ) or (outbox.claimed_until and outbox.claimed_until > now):
                 return
 
+            if not Logsheet.objects.filter(
+                pk=outbox.logsheet_id, finalized=True
+            ).exists():
+                outbox.generation += 1
+                outbox.status = FinalizationEmailOutbox.STATUS_CANCELLED
+                outbox.processed_at = now
+                outbox.claimed_until = None
+                outbox.last_error = "Cancelled because the logsheet is not finalized."
+                outbox.save(
+                    update_fields=[
+                        "generation",
+                        "status",
+                        "processed_at",
+                        "claimed_until",
+                        "last_error",
+                    ]
+                )
+                return
+
+            # Longer than the scheduler's 10-minute deadline. A killed worker
+            # leaves progress intact and the next worker can reclaim it.
+            outbox.claimed_until = now + timedelta(minutes=12)
             outbox.attempt_count += 1
-            outbox.save(update_fields=["attempt_count"])
+            outbox.save(update_fields=["claimed_until", "attempt_count"])
+            current_job = FinalizationEmailOutbox.objects.filter(
+                pk=outbox.pk,
+                generation=outbox.generation,
+                attempt_count=outbox.attempt_count,
+            )
 
-        send_finalization_summary_email(outbox.logsheet, raise_on_failure=True)
+        send_finalization_summary_email(
+            outbox.logsheet, raise_on_failure=True, outbox=outbox, deadline=deadline
+        )
 
-        FinalizationEmailOutbox.objects.filter(pk=outbox_id).update(
+        current_job.update(
             status=FinalizationEmailOutbox.STATUS_SENT,
             processed_at=timezone.now(),
             last_error="",
+            claimed_until=None,
         )
     except Exception as exc:
         logger.exception(
             "Failed processing finalization email outbox job %s.",
             outbox_id,
         )
-        FinalizationEmailOutbox.objects.filter(pk=outbox_id).update(
-            status=FinalizationEmailOutbox.STATUS_FAILED,
-            last_error=str(exc)[:2000],
-        )
+        if current_job is not None:
+            current_job.update(
+                status=FinalizationEmailOutbox.STATUS_FAILED,
+                last_error=str(exc)[:2000],
+                claimed_until=None,
+            )
 
 
 def enqueue_finalization_summary_email_job(logsheet_id):
@@ -847,15 +1006,34 @@ def enqueue_finalization_summary_email_job(logsheet_id):
         defaults={"status": FinalizationEmailOutbox.STATUS_PENDING},
     )
 
-    # If an outbox entry already exists (whether previously sent or failed),
-    # reset it to pending so that a re-finalization will enqueue a fresh job.
-    if not created and outbox.status in (
-        FinalizationEmailOutbox.STATUS_SENT,
-        FinalizationEmailOutbox.STATUS_FAILED,
-    ):
-        outbox.status = FinalizationEmailOutbox.STATUS_PENDING
-        outbox.last_error = ""
-        outbox.processed_at = None
-        outbox.save(update_fields=["status", "last_error", "processed_at"])
+    if not created:
+        # A pending row can contain partial delivery of the previous summary.
+        # Invalidate its worker before clearing progress for the revised summary.
+        FinalizationEmailOutbox.objects.filter(pk=outbox.pk).update(
+            generation=F("generation") + 1,
+            status=FinalizationEmailOutbox.STATUS_PENDING,
+            last_error="",
+            processed_at=None,
+            delivered_keys=[],
+            claimed_until=None,
+        )
+        outbox.refresh_from_db()
 
     return outbox
+
+
+def cancel_finalization_summary_email_job(logsheet_id):
+    """Fence and cancel unsent summary delivery when a logsheet is reopened."""
+    return FinalizationEmailOutbox.objects.filter(
+        logsheet_id=logsheet_id,
+        status__in=(
+            FinalizationEmailOutbox.STATUS_PENDING,
+            FinalizationEmailOutbox.STATUS_FAILED,
+        ),
+    ).update(
+        generation=F("generation") + 1,
+        status=FinalizationEmailOutbox.STATUS_CANCELLED,
+        processed_at=timezone.now(),
+        last_error="Cancelled because the logsheet was reopened.",
+        claimed_until=None,
+    )

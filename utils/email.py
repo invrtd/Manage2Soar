@@ -13,7 +13,7 @@ is primarily useful for staging/production environments where real SMTP is confi
 from email.utils import parseaddr
 
 from django.conf import settings
-from django.core.mail import EmailMessage, EmailMultiAlternatives
+from django.core.mail import EmailMessage, EmailMultiAlternatives, get_connection
 from django.core.mail import send_mail as django_send_mail
 
 # Maximum recipients to show in subject line before truncating
@@ -122,6 +122,7 @@ def send_mail(
     connection=None,
     html_message=None,
     cc=None,
+    reply_to=None,
 ):
     """Send email with dev mode support.
 
@@ -132,6 +133,7 @@ def send_mail(
     Args:
         Same as django.core.mail.send_mail, plus:
         cc: List of CC email addresses (optional)
+        reply_to: List of Reply-To addresses (optional)
 
     Returns:
         int: Number of successfully delivered messages (1 or 0)
@@ -148,14 +150,21 @@ def send_mail(
             "Set EMAIL_DEV_MODE_REDIRECT_TO or disable EMAIL_DEV_MODE."
         )
 
-    # If CC is provided, we need to use EmailMultiAlternatives instead of django_send_mail
-    if cc:
+    # CC and Reply-To require EmailMultiAlternatives instead of django_send_mail.
+    if cc or reply_to:
+        if connection is None:
+            connection = get_connection(
+                username=auth_user,
+                password=auth_password,
+                fail_silently=fail_silently,
+            )
         email = EmailMultiAlternatives(
             subject=subject,
             body=message,
             from_email=from_email,
             to=recipient_list,
-            cc=cc,
+            cc=cc or [],
+            reply_to=reply_to or [],
             connection=connection,
         )
         if html_message:
@@ -165,6 +174,10 @@ def send_mail(
             email.subject = _format_dev_mode_subject(subject, recipient_list, cc)
             email.to = redirect_list
             email.cc = []
+            if reply_to:
+                # Keep redirected development messages from replying to a
+                # production mailing list.
+                email.reply_to = redirect_list
 
         return email.send(fail_silently=fail_silently)
 

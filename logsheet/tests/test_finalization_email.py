@@ -6,6 +6,7 @@ from datetime import date, time, timedelta
 from unittest.mock import patch
 
 import pytest
+from django.template.loader import render_to_string
 from django.test import SimpleTestCase, override_settings
 
 from logsheet.models import (
@@ -16,6 +17,7 @@ from logsheet.models import (
     MaintenanceIssue,
 )
 from logsheet.utils.finalization_email import (
+    _get_finalization_recipients,
     _get_from_email,
     _normalize_members_alias_domain,
     get_finalization_email_context,
@@ -340,7 +342,10 @@ class TestGetFinalizationEmailContext:
         TowplaneCloseout.objects.create(
             logsheet=self.logsheet,
             towplane=Towplane.objects.create(name="Club C-172", n_number="N1AA"),
-            notes="<p>Oil top-off done. Brake wear noted.</p>",
+            notes=(
+                "<p>O'Neil &amp; A&amp;B inspected. See "
+                '<a href="https://example.com/?a=1&amp;b=2">log</a>.</p>'
+            ),
         )
 
         ctx = get_finalization_email_context(self.logsheet)
@@ -348,8 +353,14 @@ class TestGetFinalizationEmailContext:
         assert len(ctx["towplane_notes"]) == 1
         note = ctx["towplane_notes"][0]
         assert note["towplane_name"] == "Club C-172"
-        assert "Oil top-off done." in note["notes_html"]
-        assert "Oil top-off done." in note["notes_text"]
+        assert "O'Neil &amp; A&amp;B inspected." in note["notes_html"]
+        assert "O'Neil & A&B inspected." in note["notes_text"]
+        text_message = render_to_string(
+            "logsheet/emails/logsheet_summary_email.txt", ctx
+        )
+        assert "O'Neil & A&B inspected." in text_message
+        assert "https://example.com/?a=1&b=2" in text_message
+        assert "&amp;" not in text_message
 
     def test_blank_towplane_closeout_notes_skipped(self):
         """Issue #1155: closeouts with empty notes produce no section entry."""
@@ -609,6 +620,7 @@ class TestSendFinalizationSummaryEmail:
         assert "do@example.com" in send_kwargs["subject"]
         assert "member2@example.com" in send_kwargs["subject"]
 
+    @override_settings(EMAIL_HOST="localhost")
     @patch("logsheet.utils.finalization_email.send_mail")
     def test_email_uses_members_mailing_list_when_configured(self, mock_send):
         Member.objects.create_user(
@@ -645,6 +657,34 @@ class TestSendFinalizationSummaryEmail:
         recipient_list = mock_send.call_args.kwargs.get("recipient_list", [])
         assert recipient_list == ["members@demo.manage2soar.com"]
 
+    @override_settings(EMAIL_HOST="mail.smtp2go.com")
+    def test_smtp2go_sends_to_members_list_subscribers_without_using_public_alias(self):
+        MailingList.objects.create(
+            name="Members",
+            is_active=True,
+            sort_order=0,
+            criteria=[],
+        )
+        Member.objects.create_user(
+            username="excluded-by-postfix",
+            email="excluded'apostrophe@example.com",
+            membership_status="Full Member",
+        )
+        MailingList.objects.update_or_create(
+            name="members",
+            defaults={
+                "is_active": True,
+                "bypass_whitelist": False,
+                "criteria": [MailingListCriterion.ACTIVE_MEMBER],
+            },
+        )
+        recipients, mode = _get_finalization_recipients(
+            SiteConfiguration.objects.first()
+        )
+        assert mode == "individual"
+        assert recipients == [self.member.email]
+
+    @override_settings(EMAIL_HOST="localhost")
     @patch("logsheet.utils.finalization_email.send_mail")
     def test_email_uses_normalized_members_mailing_list_domain(self, mock_send):
         Member.objects.create_user(
@@ -808,3 +848,32 @@ class TestSendFinalizationSummaryEmail:
     def test_template_render_exception_does_not_propagate(self, mock_render):
         send_finalization_summary_email(self.logsheet)
         assert mock_render.called
+
+
+class TestPlainTextSplitEmailTemplate(SimpleTestCase):
+    def test_split_email_preserves_plain_text_and_query_string(self):
+        from types import SimpleNamespace
+
+        text_message = render_to_string(
+            "logsheet/emails/flight_split_request.txt",
+            {
+                "title": "Flight split with O'Neil & A&B",
+                "intro": "Review the request for O'Neil & A&B.",
+                "split_request": SimpleNamespace(
+                    flight_id=79,
+                    reason="O'Neil & A&B",
+                    get_split_type_display=lambda: "half split",
+                ),
+                "flight_url": "https://example.com/flight/79?a=1&b=2",
+                "request_url": "https://example.com/request/79?a=1&b=2",
+                "resolution_reason": "Reviewed by O'Neil & A&B",
+                "action_label": "Review request",
+                "club_name": "O'Neil & A&B Club",
+                "site_url": "https://example.com/?a=1&b=2",
+            },
+        )
+
+        assert "Reason: O'Neil & A&B" in text_message
+        assert "https://example.com/flight/79?a=1&b=2" in text_message
+        assert "Reviewed by O'Neil & A&B" in text_message
+        assert "&amp;" not in text_message
